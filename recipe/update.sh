@@ -1,53 +1,63 @@
 #!/bin/bash
+# Update recipe/recipe.yaml to a git-annex release from Hackage.
+# Usage: update.sh [VERSION]   (default: latest preferred version on Hackage)
 
 export PS4='> '
 
-set -u
+set -eu
 set -x
 
-recipedir=$(dirname $0 | xargs readlink -f)
-meta_yaml="$recipedir/meta.yaml"
+recipedir=$(dirname "$0" | xargs readlink -f)
+recipe="$recipedir/recipe.yaml"
 
-cd "$(mktemp -d ${TMPDIR:-/tmp}/annex-update-XXXXXXX)"
-pwd
+workdir=$(mktemp -d "${TMPDIR:-/tmp}/annex-update-XXXXXXX")
+trap 'rm -rf "$workdir"' EXIT
+cd "$workdir"
 
+if [ $# -ge 1 ] && [ -n "$1" ]; then
+    ver="$1"
+else
+    ver=$(curl --silent --fail -H 'Accept: application/json' \
+            https://hackage.haskell.org/package/git-annex/preferred \
+        | sed -n -e 's/.*"normal-version" *: *\[\([^]]*\)\].*/\1/p' \
+        | tr ',' '\n' | tr -d '" ' | sort -V | tail -n 1)
+fi
+[ -n "$ver" ] || { echo "could not determine version" >&2; exit 1; }
 
-function sedi() {
-    var="$1"
-    flavor="$2"
-    value="$3"
-    sed -i \
-        -e 's,^\({% set '$var' = "\).*\(" %} *# \['"$flavor"'\].*\),\1'${value}'\2,g' \
-        "$meta_yaml"
-}
+curl --silent --show-error --fail -L -o "git-annex-$ver.tar.gz" \
+    "https://hackage.haskell.org/package/git-annex-$ver/git-annex-$ver.tar.gz"
 
-# ensure we are at build 0
-sed -i \
-    -e 's,^{% set build = [0-9] .*,{% set build = 0 %},g'\
-    "$meta_yaml"
+if command -v sha256sum >/dev/null 2>&1; then
+    sha=$(sha256sum "git-annex-$ver.tar.gz" | awk '{print $1;}')
+else
+    sha=$(shasum -a 256 "git-annex-$ver.tar.gz" | awk '{print $1;}')
+fi
 
-# the simple one
+old_ver=$(sed -n -e 's/^ *version: *"\(.*\)" *$/\1/p' "$recipe" | head -n 1)
+old_sha=$(awk '
+    /url:.*hackage\.haskell\.org\/package\/git-annex/ {f=1; next}
+    f && /^ *sha256:/ {gsub(/^ *sha256: *"?|"? *$/, ""); print; exit}
+' "$recipe")
 
-ver=$(curl --silent http://hackage.haskell.org/package/git-annex | sed -n -e '/hackage.haskell.org.package.git-annex-/s,.*git-annex-\([0-9.]*\).*,\1,p')
-wget http://hackage.haskell.org/package/git-annex-$ver/git-annex-$ver.tar.gz
-sha=$(sha256sum git-annex-$ver.tar.gz | awk '{print $1;}')
+set +x
 
-sedi version "not nodep" "$ver"
-sedi sha256 "not nodep" "$sha"
+# version line under context (first match only), sha256 of the git-annex source
+awk -v ver="$ver" -v sha="$sha" -v changed="$([ "$ver" != "$old_ver" ] && echo 1 || echo 0)" '
+    !vdone && /^ *version: *"/ {
+        sub(/"[^"]*"/, "\"" ver "\""); vdone=1
+    }
+    /url:.*hackage\.haskell\.org\/package\/git-annex/ {f=1}
+    f && /^ *sha256:/ {
+        sub(/sha256:.*/, "sha256: \"" sha "\""); f=0
+    }
+    /^build:/ {inbuild=1; print; next}
+    inbuild && /^ *number:/ && changed == 1 {
+        sub(/number:.*/, "number: 0"); inbuild=0
+    }
+    {print}
+' "$recipe" > "$workdir/recipe.yaml.new"
 
-# now the nodep one for which there is a dance to do
-standalone=git-annex-standalone-amd64.tar.gz
-[ ! -e "$standalone" ] || rm -f "$standalone"
-wget https://downloads.kitenet.net/git-annex/linux/current/$standalone
-nodep_sha=$(sha256sum "$standalone" | awk '{print $1;}')
-nodep_size=$(du -b "$standalone" | awk '{print $1;}')
-tar -xzf "$standalone"
-nodep_version_printed=$(git-annex.linux/git-annex version | awk '/git-annex version:/{print $3;}')
+cat "$workdir/recipe.yaml.new" > "$recipe"
 
-sedi version "nodep" "$ver"
-sedi size "nodep" "$nodep_size"
-sedi sha256 "nodep" "$nodep_sha"
-sedi version_printed "nodep" "$nodep_version_printed"
-
-git -C "$recipedir" diff
-
+echo "version: $old_ver -> $ver"
+echo "sha256:  $old_sha -> $sha"
